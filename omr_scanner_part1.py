@@ -4,6 +4,8 @@ import numpy as np
 import pandas as pd
 import json
 import os
+import hashlib
+from datetime import datetime
 from itertools import combinations
 
 st.set_page_config(page_title="TNPSC Part-I 200-Q Capsule OMR Scanner", layout="wide")
@@ -17,6 +19,12 @@ if not os.path.exists(LAYOUT_FILE):
 with open(LAYOUT_FILE, "r", encoding="utf-8") as f:
     LAYOUT = json.load(f)
 
+# ஸ்கேன் செய்த தாள்கள் மற்றும் Answer Key-ஐ சேமிக்கும் Folder
+HISTORY_DIR = "saved_history"
+os.makedirs(HISTORY_DIR, exist_ok=True)
+HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
+SAVED_KEY_FILE = os.path.join(HISTORY_DIR, "active_answer_key.csv")
+
 WARP_W_MM = LAYOUT["warp_width_mm"]
 WARP_H_MM = LAYOUT["warp_height_mm"]
 PX_PER_MM = 10  # 1850 x 2760 px
@@ -25,11 +33,107 @@ WARP_H = int(round(WARP_H_MM * PX_PER_MM))
 EXPECTED_ASPECT = WARP_W_MM / WARP_H_MM
 OPTIONS = ["A", "B", "C", "D", "E"]
 
-# Camera மூலம் வரிசையாக Scan செய்யும் முடிவுகளைச் சேமிக்க Session State
-if "cam_batch" not in st.session_state:
-    st.session_state.cam_batch = []
+
+# ==========================================================
+# History Storage Helper Functions
+# ==========================================================
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    return []
 
 
+def save_history(records):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
+
+
+def upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig):
+    """ஸ்கேன் செய்த தாளைப் படம் மற்றும் Audit CSV-உடன் சேமிக்கும்."""
+    records = load_history()
+
+    img_filename = f"scan_{scan_id}.jpg"
+    audit_filename = f"audit_{scan_id}.csv"
+    img_path = os.path.join(HISTORY_DIR, img_filename)
+    audit_path = os.path.join(HISTORY_DIR, audit_filename)
+
+    # மொபைலில் வேகமாகத் திறக்க படத்தைச் சற்றுச் சுருக்கி JPG-ஆகச் சேமித்தல்
+    h, w = annotated_img.shape[:2]
+    if w > 1000:
+        scale = 1000.0 / w
+        save_img = cv2.resize(annotated_img, (1000, int(h * scale)))
+    else:
+        save_img = annotated_img
+    cv2.imwrite(img_path, save_img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+
+    pd.DataFrame(summary["Details"]).to_csv(audit_path, index=False)
+
+    new_record = {
+        "id": scan_id,
+        "Candidate": label,
+        "Scanned Time": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+        "Attendance": summary["Attendance"],
+        "Correct": summary["Correct"],
+        "Wrong": summary["Wrong"],
+        "Double Shaded": summary["Double_Shaded"],
+        "Total Incorrect": summary["Total_Incorrect"],
+        "Option E": summary["Option_E"],
+        "Unanswered": summary["Unanswered"],
+        "Total Marks": summary["Marks"],
+        "img_file": img_filename,
+        "audit_file": audit_filename,
+        "settings_sig": settings_sig,
+    }
+
+    updated = False
+    for idx, rec in enumerate(records):
+        if rec["id"] == scan_id:
+            # பெயர் ஏற்கனவே இருந்தால், புதிதாகக் கொடுத்தால் மட்டுமே மாற்றுதல்
+            if not label.startswith("Camera_Scan_"):
+                new_record["Candidate"] = label
+            else:
+                new_record["Candidate"] = rec["Candidate"]
+            records[idx] = new_record
+            updated = True
+            break
+
+    if not updated:
+        records.insert(0, new_record)  # சமீபத்திய ஸ்கேன் மேலே தோன்றும்
+
+    save_history(records)
+    return new_record
+
+
+def delete_scan_record(scan_id):
+    records = load_history()
+    remaining = []
+    for rec in records:
+        if rec["id"] == scan_id:
+            for key in ("img_file", "audit_file"):
+                fpath = os.path.join(HISTORY_DIR, rec.get(key, ""))
+                if os.path.exists(fpath):
+                    os.remove(fpath)
+        else:
+            remaining.append(rec)
+    save_history(remaining)
+
+
+def clear_all_history():
+    for rec in load_history():
+        for key in ("img_file", "audit_file"):
+            fpath = os.path.join(HISTORY_DIR, rec.get(key, ""))
+            if os.path.exists(fpath):
+                os.remove(fpath)
+    save_history([])
+
+
+# ==========================================================
+# OMR Detection & Evaluation Logic
+# ==========================================================
 def order_quad(pts):
     pts = np.array(pts, dtype=np.float32)
     s = pts.sum(axis=1)
@@ -54,7 +158,6 @@ def find_corner_markers(image):
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # மொபைல் கேமரா resolution-க்கு ஏற்ப adaptive blockSize தானாக அமைதல்
     blk = max(31, int(min(h, w) * 0.06) | 1)
     thresh = cv2.adaptiveThreshold(
         blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blk, 18
@@ -169,7 +272,7 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
     annotated = warped.copy()
 
     if print_mode == "color":
-        channel = warped[:, :, 2]  # Red Channel
+        channel = warped[:, :, 2]
         inner_factor = 0.86
         c_val = 18
     else:
@@ -278,11 +381,29 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
 
 
 # ==========================================================
-# Sidebar: Answer Key & Scanner Settings
+# Sidebar: Answer Key (Auto-Saved) & Scanner Settings
 # ==========================================================
 with st.sidebar:
     st.header("1. Answer Key & Settings")
-    key_file = st.file_uploader("Upload Answer Key CSV (Question, Answer)", type=["csv"])
+    uploaded_key = st.file_uploader("Upload / Replace Answer Key CSV", type=["csv"])
+    if uploaded_key is not None:
+        with open(SAVED_KEY_FILE, "wb") as kf:
+            kf.write(uploaded_key.getvalue())
+        st.success("புதிய Answer Key சேமிக்கப்பட்டது!")
+
+    answer_key = None
+    if os.path.exists(SAVED_KEY_FILE):
+        try:
+            df_key = pd.read_csv(SAVED_KEY_FILE)
+            df_key.columns = [c.strip().lower() for c in df_key.columns]
+            answer_key = {
+                int(row[df_key.columns[0]]): str(row[df_key.columns[1]]).strip().upper()
+                for _, row in df_key.iterrows()
+            }
+            st.info(f"Active Answer Key: {len(answer_key)} கேள்விகள் தயாராக உள்ளன.")
+        except Exception:
+            st.error("சேமித்த Answer Key-ஐப் படிக்க முடியவில்லை. மீண்டும் Upload செய்யவும்.")
+
     mode_choice = st.radio(
         "OMR Print Mode",
         ["Color Print (Pink/Magenta OMR)", "Black & White / Photocopy"]
@@ -291,175 +412,182 @@ with st.sidebar:
     marks_per_q = st.number_input("Marks per Question", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
     sensitivity = st.slider("Shading Sensitivity", 0.25, 0.75, 0.45, 0.05)
 
-if not key_file:
-    st.info("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
-    st.stop()
-
-df_key = pd.read_csv(key_file)
-df_key.columns = [c.strip().lower() for c in df_key.columns]
-answer_key = {
-    int(row[df_key.columns[0]]): str(row[df_key.columns[1]]).strip().upper()
-    for _, row in df_key.iterrows()
-}
+settings_sig = f"{print_mode}_{sensitivity}_{marks_per_q}_{len(answer_key) if answer_key else 0}"
+saved_records = load_history()
 
 # ==========================================================
-# Main Tabs: Direct Mobile Camera vs Upload / HD Camera
+# 3 Tabs: Camera | Upload | Saved History
 # ==========================================================
-tab_cam, tab_upload = st.tabs(["Direct Mobile Camera", "Upload / HD Camera (Batch)"])
+tab_cam, tab_upload, tab_saved = st.tabs([
+    "Direct Mobile Camera",
+    "Upload / HD Camera",
+    f"Saved Scans ({len(saved_records)})"
+])
 
+# --- Tab 1: Direct Mobile Camera ---
 with tab_cam:
-    st.caption(
-        "குறிப்பு: கேமரா திறந்ததும் மேல் மூலையில் உள்ள Flip ஐகானை அழுத்தி Back Camera-க்கு மாற்றவும். "
-        "4 மூலை கருப்பு சதுரங்களும் தெளிவாகத் தெரியுமாறு நேராகப் போட்டோ எடுக்கவும்."
-    )
-    cand_name = st.text_input("Candidate Name / Register No", placeholder="எ.கா: Vigneshwaran V - 1042")
-    cam_photo = st.camera_input("OMR தாளைப் போட்டோ எடுக்கவும்")
+    if not answer_key:
+        st.warning("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
+    else:
+        st.caption("ஸ்கேன் செய்தவுடன் முடிவுகள் தானாகவே 'Saved Scans' பகுதியில் சேமிக்கப்படும்.")
+        cand_name = st.text_input("Candidate Name / Register No", placeholder="எ.கா: Vigneshwaran V - 1042")
+        cam_photo = st.camera_input("OMR தாளைப் போட்டோ எடுக்கவும்")
 
-    if cam_photo is not None:
-        file_bytes = np.asarray(bytearray(cam_photo.getvalue()), dtype=np.uint8)
-        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        if cam_photo is not None:
+            raw_bytes = cam_photo.getvalue()
+            scan_id = hashlib.md5(raw_bytes).hexdigest()[:12]
+            existing = next((r for r in load_history() if r["id"] == scan_id), None)
 
-        if min(img.shape[:2]) < 550:
-            st.warning(
-                "கேமரா படம் குறைந்த Resolution-ல் உள்ளது. 200 கேள்விகளுக்குத் துல்லியம் குறைந்தால், "
-                "'Upload / HD Camera' Tab-ல் நேரடியாக HD போட்டோ எடுத்து Scan செய்யவும்."
-            )
+            if existing and existing.get("settings_sig") == settings_sig:
+                rec = existing
+            else:
+                file_bytes = np.frombuffer(raw_bytes, dtype=np.uint8)
+                img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+                summary, annotated_img = evaluate_omr(
+                    img, answer_key, print_mode, sensitivity, marks_per_q
+                )
+                if summary is None:
+                    st.error("4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை. நேராகப் போட்டோ எடுக்கவும்.")
+                    rec = None
+                else:
+                    label = cand_name.strip() or f"Camera_Scan_{len(load_history()) + 1}"
+                    rec = upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig)
+                    st.toast("தானாகவே சேமிக்கப்பட்டது! (Saved Scans-ல் பார்க்கலாம்)")
 
-        summary, annotated_img = evaluate_omr(
-            img, answer_key, print_mode, sensitivity, marks_per_q
+            if rec:
+                st.success(
+                    f"Saved: {rec['Candidate']} | Correct: {rec['Correct']}/200 | "
+                    f"Marks: {rec['Total Marks']} | Attendance: {rec['Attendance']}"
+                )
+                m1, m2, m3, m4, m5, m6 = st.columns(6)
+                m1.metric("Correct", rec["Correct"])
+                m2.metric("Wrong", rec["Wrong"])
+                m3.metric("Double Shaded", rec["Double Shaded"])
+                m4.metric("Option E", rec["Option E"])
+                m5.metric("Unanswered", rec["Unanswered"])
+                m6.metric("Marks", rec["Total Marks"])
+
+                img_path = os.path.join(HISTORY_DIR, rec["img_file"])
+                if os.path.exists(img_path):
+                    st.image(
+                        img_path,
+                        caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
+                        use_container_width=True
+                    )
+
+# --- Tab 2: Upload / HD Camera ---
+with tab_upload:
+    if not answer_key:
+        st.warning("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
+    else:
+        st.caption("Upload செய்யும் அனைத்து தாள்களும் தானாகவே 'Saved Scans' பகுதியில் சேமிக்கப்படும்.")
+        omr_files = st.file_uploader(
+            "Upload Portrait A4 OMR Images (JPG/PNG)",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True
         )
 
-        if summary is None:
-            st.error("4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை. நல்ல வெளிச்சத்தில் தாளை நேராக வைத்து மீண்டும் போட்டோ எடுக்கவும்.")
-        else:
-            st.success(f"Correct: {summary['Correct']} / 200  |  Marks: {summary['Marks']}  |  Attendance: {summary['Attendance']}")
-            m1, m2, m3, m4, m5, m6 = st.columns(6)
-            m1.metric("Correct", summary["Correct"])
-            m2.metric("Wrong", summary["Wrong"])
-            m3.metric("Double Shaded", summary["Double_Shaded"])
-            m4.metric("Option E", summary["Option_E"])
-            m5.metric("Unanswered", summary["Unanswered"])
-            m6.metric("Marks", summary["Marks"])
+        if omr_files:
+            for file in omr_files:
+                raw_bytes = file.getvalue()
+                scan_id = hashlib.md5(raw_bytes).hexdigest()[:12]
+                existing = next((r for r in load_history() if r["id"] == scan_id), None)
 
-            c_save, c_audit = st.columns(2)
-            with c_save:
-                if st.button("Save to Batch List", type="primary", use_container_width=True):
-                    label = cand_name.strip() or f"Candidate_{len(st.session_state.cam_batch) + 1}"
-                    st.session_state.cam_batch.append({
-                        "Candidate": label,
-                        "Attendance": summary["Attendance"],
-                        "Correct": summary["Correct"],
-                        "Wrong": summary["Wrong"],
-                        "Double Shaded": summary["Double_Shaded"],
-                        "Total Incorrect": summary["Total_Incorrect"],
-                        "Option E": summary["Option_E"],
-                        "Unanswered": summary["Unanswered"],
-                        "Total Marks": summary["Marks"]
-                    })
-                    st.toast(f"{label} சேமிக்கப்பட்டது!")
+                if existing and existing.get("settings_sig") == settings_sig:
+                    rec = existing
+                else:
+                    file_bytes = np.frombuffer(raw_bytes, dtype=np.uint8)
+                    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+                    summary, annotated_img = evaluate_omr(
+                        img, answer_key, print_mode, sensitivity, marks_per_q
+                    )
+                    if summary is None:
+                        st.error(f"{file.name}: 4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை.")
+                        continue
+                    label = os.path.splitext(file.name)[0]
+                    rec = upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig)
 
-            with c_audit:
-                detail_df = pd.DataFrame(summary["Details"])
-                st.download_button(
-                    "Download 200-Q Audit CSV",
-                    detail_df.to_csv(index=False).encode("utf-8"),
-                    f"audit_{(cand_name.strip() or 'camera_scan').replace(' ', '_')}.csv",
-                    "text/csv",
-                    use_container_width=True
-                )
+                with st.expander(
+                    f"{rec['Candidate']} — Correct: {rec['Correct']}/200 | Marks: {rec['Total Marks']}",
+                    expanded=True
+                ):
+                    m1, m2, m3, m4, m5, m6 = st.columns(6)
+                    m1.metric("Correct", rec["Correct"])
+                    m2.metric("Wrong", rec["Wrong"])
+                    m3.metric("Double Shaded", rec["Double Shaded"])
+                    m4.metric("Option E", rec["Option E"])
+                    m5.metric("Unanswered", rec["Unanswered"])
+                    m6.metric("Marks", rec["Total Marks"])
 
-            st.image(
-                cv2.cvtColor(annotated_img, cv2.COLOR_BGR2RGB),
-                caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
-                use_container_width=True
-            )
+                    img_path = os.path.join(HISTORY_DIR, rec["img_file"])
+                    if os.path.exists(img_path):
+                        st.image(img_path, use_container_width=True)
 
-    if st.session_state.cam_batch:
-        st.divider()
-        st.subheader(f"Saved Camera Scans ({len(st.session_state.cam_batch)})")
-        cam_df = pd.DataFrame(st.session_state.cam_batch)
-        st.dataframe(cam_df, use_container_width=True)
+# --- Tab 3: Saved Scans (வெளியே சென்று திரும்பினாலும் இங்கே அனைத்தும் இருக்கும்) ---
+with tab_saved:
+    records = load_history()
+    if not records:
+        st.info("இதுவரை எந்த OMR தாளும் சேமிக்கப்படவில்லை. Camera அல்லது Upload மூலம் ஸ்கேன் செய்யவும்.")
+    else:
+        st.subheader(f"சேமிக்கப்பட்ட அனைத்து தாள்கள் ({len(records)})")
+
+        summary_cols = [
+            "Candidate", "Scanned Time", "Attendance", "Correct", "Wrong",
+            "Double Shaded", "Total Incorrect", "Option E", "Unanswered", "Total Marks"
+        ]
+        summary_df = pd.DataFrame(records)[summary_cols]
+        st.dataframe(summary_df, use_container_width=True)
+
         b1, b2 = st.columns(2)
         with b1:
             st.download_button(
                 "Download All Saved Results (CSV)",
-                cam_df.to_csv(index=False).encode("utf-8"),
-                "tnpsc_camera_batch_results.csv",
+                summary_df.to_csv(index=False).encode("utf-8"),
+                f"tnpsc_omr_saved_results_{datetime.now().strftime('%Y%m%d')}.csv",
                 "text/csv",
+                type="primary",
                 use_container_width=True
             )
         with b2:
-            if st.button("Clear Saved List", use_container_width=True):
-                st.session_state.cam_batch = []
+            if st.button("Clear All Saved Scans", use_container_width=True):
+                clear_all_history()
                 st.rerun()
 
-with tab_upload:
-    st.caption("மொபைலில் 'Browse files' தொட்டு நேரடியாக Phone HD Camera-விலும் போட்டோ எடுக்கலாம், அல்லது பல படங்களை ஒன்றாக Upload செய்யலாம்.")
-    omr_files = st.file_uploader(
-        "Upload Portrait A4 OMR Images (JPG/PNG)",
-        type=["jpg", "jpeg", "png"],
-        accept_multiple_files=True
-    )
-
-    if omr_files:
-        batch_results = []
-        for file in omr_files:
-            file_bytes = np.asarray(bytearray(file.read()), dtype=np.uint8)
-            img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-
-            summary, annotated_img = evaluate_omr(
-                img, answer_key, print_mode, sensitivity, marks_per_q
-            )
-            if summary is None:
-                st.error(f"{file.name}: 4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை.")
-                continue
-
-            batch_results.append({
-                "File Name": file.name,
-                "Attendance": summary["Attendance"],
-                "Correct": summary["Correct"],
-                "Wrong": summary["Wrong"],
-                "Double Shaded": summary["Double_Shaded"],
-                "Total Incorrect": summary["Total_Incorrect"],
-                "Option E": summary["Option_E"],
-                "Unanswered": summary["Unanswered"],
-                "Total Marks": summary["Marks"]
-            })
-
+        st.divider()
+        for rec in records:
             with st.expander(
-                f"{file.name} — Correct: {summary['Correct']}/200 | Marks: {summary['Marks']} ({summary['Attendance']})",
-                expanded=True
+                f"{rec['Candidate']} — Correct: {rec['Correct']}/200 | Marks: {rec['Total Marks']} ({rec['Scanned Time']})"
             ):
                 m1, m2, m3, m4, m5, m6 = st.columns(6)
-                m1.metric("Correct", summary["Correct"])
-                m2.metric("Wrong", summary["Wrong"])
-                m3.metric("Double Shaded", summary["Double_Shaded"])
-                m4.metric("Option E", summary["Option_E"])
-                m5.metric("Unanswered", summary["Unanswered"])
-                m6.metric("Marks", summary["Marks"])
+                m1.metric("Correct", rec["Correct"])
+                m2.metric("Wrong", rec["Wrong"])
+                m3.metric("Double Shaded", rec["Double Shaded"])
+                m4.metric("Option E", rec["Option E"])
+                m5.metric("Unanswered", rec["Unanswered"])
+                m6.metric("Marks", rec["Total Marks"])
 
-                st.image(
-                    cv2.cvtColor(annotated_img, cv2.COLOR_BGR2RGB),
-                    caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
-                    use_container_width=True
-                )
+                img_path = os.path.join(HISTORY_DIR, rec.get("img_file", ""))
+                if os.path.exists(img_path):
+                    st.image(
+                        img_path,
+                        caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
+                        use_container_width=True
+                    )
 
-                detail_df = pd.DataFrame(summary["Details"])
-                st.download_button(
-                    f"Download 200-Q Audit CSV ({file.name})",
-                    detail_df.to_csv(index=False).encode("utf-8"),
-                    f"audit_{os.path.splitext(file.name)[0]}.csv",
-                    "text/csv",
-                    key=f"dl_{file.name}"
-                )
-
-        if batch_results:
-            res_df = pd.DataFrame(batch_results)
-            st.subheader("Batch Score Summary")
-            st.dataframe(res_df, use_container_width=True)
-            st.download_button(
-                "Download All Candidates Summary (CSV)",
-                res_df.to_csv(index=False).encode("utf-8"),
-                "tnpsc_200q_capsule_batch_results.csv",
-                "text/csv"
-            )
+                c_dl, c_del = st.columns(2)
+                audit_path = os.path.join(HISTORY_DIR, rec.get("audit_file", ""))
+                with c_dl:
+                    if os.path.exists(audit_path):
+                        with open(audit_path, "rb") as af:
+                            st.download_button(
+                                "Download 200-Q Audit CSV",
+                                af.read(),
+                                f"audit_{rec['Candidate'].replace(' ', '_')}.csv",
+                                "text/csv",
+                                key=f"hist_dl_{rec['id']}",
+                                use_container_width=True
+                            )
+                with c_del:
+                    if st.button("Delete This Scan", key=f"hist_del_{rec['id']}", use_container_width=True):
+                        delete_scan_record(rec["id"])
+                        st.rerun()
