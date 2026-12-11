@@ -4,12 +4,13 @@ import numpy as np
 import pandas as pd
 import json
 import os
+import shutil
 import hashlib
 from datetime import datetime
 from itertools import combinations
 
-st.set_page_config(page_title="TNPSC Part-I 200-Q Capsule OMR Scanner", layout="wide")
-st.title("TNPSC Part-I (200 Questions — Capsule OMR) Scanner")
+st.set_page_config(page_title="TNPSC Part-I 200-Q Multi-Test OMR Scanner", layout="wide")
+st.title("TNPSC Part-I (200 Questions) — Multi-Test OMR Scanner")
 
 LAYOUT_FILE = "omr_part1_layout.json"
 if not os.path.exists(LAYOUT_FILE):
@@ -19,11 +20,10 @@ if not os.path.exists(LAYOUT_FILE):
 with open(LAYOUT_FILE, "r", encoding="utf-8") as f:
     LAYOUT = json.load(f)
 
-# ஸ்கேன் செய்த தாள்கள் மற்றும் Answer Key-ஐ சேமிக்கும் Folder
-HISTORY_DIR = "saved_history"
-os.makedirs(HISTORY_DIR, exist_ok=True)
-HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
-SAVED_KEY_FILE = os.path.join(HISTORY_DIR, "active_answer_key.csv")
+# அனைத்து தேர்வுகளையும் தனித்தனி Folder-களில் சேமிக்கும் முதன்மை இடம்
+TESTS_ROOT = "saved_tests"
+os.makedirs(TESTS_ROOT, exist_ok=True)
+TESTS_INDEX_FILE = os.path.join(TESTS_ROOT, "tests_index.json")
 
 WARP_W_MM = LAYOUT["warp_width_mm"]
 WARP_H_MM = LAYOUT["warp_height_mm"]
@@ -35,33 +35,86 @@ OPTIONS = ["A", "B", "C", "D", "E"]
 
 
 # ==========================================================
-# History Storage Helper Functions
+# Multi-Test Management Helper Functions
 # ==========================================================
-def load_history():
-    if os.path.exists(HISTORY_FILE):
+def load_tests_index():
+    if os.path.exists(TESTS_INDEX_FILE):
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            with open(TESTS_INDEX_FILE, "r", encoding="utf-8") as f:
+                tests = json.load(f)
+                if tests:
+                    return tests
+        except Exception:
+            pass
+    default_test = [{"id": "test_default_1", "name": "Test 1"}]
+    save_tests_index(default_test)
+    os.makedirs(os.path.join(TESTS_ROOT, "test_default_1"), exist_ok=True)
+    return default_test
+
+
+def save_tests_index(tests):
+    with open(TESTS_INDEX_FILE, "w", encoding="utf-8") as f:
+        json.dump(tests, f, indent=2, ensure_ascii=False)
+
+
+def create_new_test(test_name):
+    tests = load_tests_index()
+    clean_name = test_name.strip()
+    if not clean_name:
+        return None
+    test_id = f"test_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:18]}"
+    os.makedirs(os.path.join(TESTS_ROOT, test_id), exist_ok=True)
+    tests.append({"id": test_id, "name": clean_name})
+    save_tests_index(tests)
+    return test_id
+
+
+def delete_test(test_id):
+    tests = load_tests_index()
+    remaining = [t for t in tests if t["id"] != test_id]
+    test_dir = os.path.join(TESTS_ROOT, test_id)
+    if os.path.exists(test_dir):
+        shutil.rmtree(test_dir, ignore_errors=True)
+    if not remaining:
+        remaining = [{"id": "test_default_1", "name": "Test 1"}]
+        os.makedirs(os.path.join(TESTS_ROOT, "test_default_1"), exist_ok=True)
+    save_tests_index(remaining)
+    return remaining[0]["id"]
+
+
+def get_test_paths(test_id):
+    test_dir = os.path.join(TESTS_ROOT, test_id)
+    os.makedirs(test_dir, exist_ok=True)
+    return (
+        test_dir,
+        os.path.join(test_dir, "history.json"),
+        os.path.join(test_dir, "answer_key.csv"),
+    )
+
+
+def load_history(history_file):
+    if os.path.exists(history_file):
+        try:
+            with open(history_file, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return []
     return []
 
 
-def save_history(records):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+def save_history(history_file, records):
+    with open(history_file, "w", encoding="utf-8") as f:
         json.dump(records, f, indent=2, ensure_ascii=False)
 
 
-def upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig):
-    """ஸ்கேன் செய்த தாளைப் படம் மற்றும் Audit CSV-உடன் சேமிக்கும்."""
-    records = load_history()
+def upsert_scan_record(test_dir, history_file, scan_id, label, summary, annotated_img, settings_sig):
+    records = load_history(history_file)
 
     img_filename = f"scan_{scan_id}.jpg"
     audit_filename = f"audit_{scan_id}.csv"
-    img_path = os.path.join(HISTORY_DIR, img_filename)
-    audit_path = os.path.join(HISTORY_DIR, audit_filename)
+    img_path = os.path.join(test_dir, img_filename)
+    audit_path = os.path.join(test_dir, audit_filename)
 
-    # மொபைலில் வேகமாகத் திறக்க படத்தைச் சற்றுச் சுருக்கி JPG-ஆகச் சேமித்தல்
     h, w = annotated_img.shape[:2]
     if w > 1000:
         scale = 1000.0 / w
@@ -92,47 +145,44 @@ def upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig):
     updated = False
     for idx, rec in enumerate(records):
         if rec["id"] == scan_id:
-            # பெயர் ஏற்கனவே இருந்தால், புதிதாகக் கொடுத்தால் மட்டுமே மாற்றுதல்
-            if not label.startswith("Camera_Scan_"):
-                new_record["Candidate"] = label
-            else:
+            if label.startswith("Camera_Scan_"):
                 new_record["Candidate"] = rec["Candidate"]
             records[idx] = new_record
             updated = True
             break
 
     if not updated:
-        records.insert(0, new_record)  # சமீபத்திய ஸ்கேன் மேலே தோன்றும்
+        records.insert(0, new_record)
 
-    save_history(records)
+    save_history(history_file, records)
     return new_record
 
 
-def delete_scan_record(scan_id):
-    records = load_history()
+def delete_scan_record(test_dir, history_file, scan_id):
+    records = load_history(history_file)
     remaining = []
     for rec in records:
         if rec["id"] == scan_id:
             for key in ("img_file", "audit_file"):
-                fpath = os.path.join(HISTORY_DIR, rec.get(key, ""))
+                fpath = os.path.join(test_dir, rec.get(key, ""))
                 if os.path.exists(fpath):
                     os.remove(fpath)
         else:
             remaining.append(rec)
-    save_history(remaining)
+    save_history(history_file, remaining)
 
 
-def clear_all_history():
-    for rec in load_history():
+def clear_test_history(test_dir, history_file):
+    for rec in load_history(history_file):
         for key in ("img_file", "audit_file"):
-            fpath = os.path.join(HISTORY_DIR, rec.get(key, ""))
+            fpath = os.path.join(test_dir, rec.get(key, ""))
             if os.path.exists(fpath):
                 os.remove(fpath)
-    save_history([])
+    save_history(history_file, [])
 
 
 # ==========================================================
-# OMR Detection & Evaluation Logic
+# OMR Detection & Evaluation Logic (4mm Capsule)
 # ==========================================================
 def order_quad(pts):
     pts = np.array(pts, dtype=np.float32)
@@ -381,29 +431,79 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
 
 
 # ==========================================================
-# Sidebar: Answer Key (Auto-Saved) & Scanner Settings
+# Sidebar: Multi-Test Selector + Per-Test Answer Key
 # ==========================================================
+tests_list = load_tests_index()
+test_ids = [t["id"] for t in tests_list]
+id_to_name = {t["id"]: t["name"] for t in tests_list}
+
+if "test_selector" not in st.session_state or st.session_state.test_selector not in test_ids:
+    st.session_state.test_selector = test_ids[0]
+
 with st.sidebar:
-    st.header("1. Answer Key & Settings")
-    uploaded_key = st.file_uploader("Upload / Replace Answer Key CSV", type=["csv"])
+    st.header("1. Test Manager (Multi-Test)")
+
+    active_test_id = st.selectbox(
+        "Active Test தேர்ந்தெடுக்கவும்",
+        options=test_ids,
+        format_func=lambda tid: id_to_name[tid],
+        key="test_selector"
+    )
+    active_test_name = id_to_name[active_test_id]
+
+    with st.expander("➕ புதிய Test உருவாக்க / நீக்க"):
+        new_t_name = st.text_input("புதிய Test பெயர்", placeholder="எ.கா: Mock Test 2 - Dec 12")
+        if st.button("Create New Test", type="primary", use_container_width=True):
+            if new_t_name.strip():
+                created_id = create_new_test(new_t_name)
+                st.session_state.test_selector = created_id
+                st.rerun()
+            else:
+                st.warning("Test பெயரை டைப் செய்யவும்.")
+
+        if len(tests_list) > 1:
+            st.divider()
+            if st.button(f"Delete '{active_test_name}'", use_container_width=True):
+                fallback_id = delete_test(active_test_id)
+                st.session_state.test_selector = fallback_id
+                st.rerun()
+
+    st.divider()
+    st.header(f"2. Answer Key ({active_test_name})")
+
+    TEST_DIR, HISTORY_FILE, SAVED_KEY_FILE = get_test_paths(active_test_id)
+
+    # ஒவ்வொரு தேர்வுக்கும் தனி Uploader Key இருப்பதால் Answer Key ஒன்றுடன் ஒன்று கலக்காது
+    uploaded_key = st.file_uploader(
+        f"Upload CSV Key for '{active_test_name}'",
+        type=["csv"],
+        key=f"key_uploader_{active_test_id}"
+    )
     if uploaded_key is not None:
         with open(SAVED_KEY_FILE, "wb") as kf:
             kf.write(uploaded_key.getvalue())
-        st.success("புதிய Answer Key சேமிக்கப்பட்டது!")
+        st.success(f"'{active_test_name}' Answer Key சேமிக்கப்பட்டது!")
 
     answer_key = None
+    key_hash = "nokey"
     if os.path.exists(SAVED_KEY_FILE):
         try:
+            with open(SAVED_KEY_FILE, "rb") as kf:
+                key_hash = hashlib.md5(kf.read()).hexdigest()[:8]
             df_key = pd.read_csv(SAVED_KEY_FILE)
             df_key.columns = [c.strip().lower() for c in df_key.columns]
             answer_key = {
                 int(row[df_key.columns[0]]): str(row[df_key.columns[1]]).strip().upper()
                 for _, row in df_key.iterrows()
             }
-            st.info(f"Active Answer Key: {len(answer_key)} கேள்விகள் தயாராக உள்ளன.")
+            st.info(f"Active Key: {len(answer_key)} கேள்விகள் தயார்")
         except Exception:
-            st.error("சேமித்த Answer Key-ஐப் படிக்க முடியவில்லை. மீண்டும் Upload செய்யவும்.")
+            st.error("Answer Key கோப்பைப் படிக்க முடியவில்லை. மீண்டும் Upload செய்யவும்.")
+    else:
+        st.warning(f"'{active_test_name}'-க்கு இன்னும் Answer Key Upload செய்யவில்லை.")
 
+    st.divider()
+    st.header("3. Scanner Settings")
     mode_choice = st.radio(
         "OMR Print Mode",
         ["Color Print (Pink/Magenta OMR)", "Black & White / Photocopy"]
@@ -412,11 +512,18 @@ with st.sidebar:
     marks_per_q = st.number_input("Marks per Question", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
     sensitivity = st.slider("Shading Sensitivity", 0.25, 0.75, 0.45, 0.05)
 
-settings_sig = f"{print_mode}_{sensitivity}_{marks_per_q}_{len(answer_key) if answer_key else 0}"
-saved_records = load_history()
+settings_sig = f"{active_test_id}_{key_hash}_{print_mode}_{sensitivity}_{marks_per_q}"
+saved_records = load_history(HISTORY_FILE)
+
+# எந்தத் தேர்வு இப்போது Active-ல் உள்ளது என்பதைத் தெளிவாகக் காட்டும் Banner
+st.info(
+    f"**Active Test:** {active_test_name}  |  "
+    f"**Answer Key:** {'Ready (' + str(len(answer_key)) + ' Q)' if answer_key else 'Not Uploaded'}  |  "
+    f"**Saved Papers:** {len(saved_records)}"
+)
 
 # ==========================================================
-# 3 Tabs: Camera | Upload | Saved History
+# 3 Tabs: Camera | Upload | Saved Scans (Per Active Test)
 # ==========================================================
 tab_cam, tab_upload, tab_saved = st.tabs([
     "Direct Mobile Camera",
@@ -427,16 +534,22 @@ tab_cam, tab_upload, tab_saved = st.tabs([
 # --- Tab 1: Direct Mobile Camera ---
 with tab_cam:
     if not answer_key:
-        st.warning("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
+        st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
     else:
-        st.caption("ஸ்கேன் செய்தவுடன் முடிவுகள் தானாகவே 'Saved Scans' பகுதியில் சேமிக்கப்படும்.")
-        cand_name = st.text_input("Candidate Name / Register No", placeholder="எ.கா: Vigneshwaran V - 1042")
-        cam_photo = st.camera_input("OMR தாளைப் போட்டோ எடுக்கவும்")
+        cand_name = st.text_input(
+            "Candidate Name / Register No",
+            placeholder="எ.கா: Vigneshwaran V - 1042",
+            key=f"cand_name_{active_test_id}"
+        )
+        cam_photo = st.camera_input(
+            f"OMR தாளைப் போட்டோ எடுக்கவும் ({active_test_name})",
+            key=f"cam_input_{active_test_id}"
+        )
 
         if cam_photo is not None:
             raw_bytes = cam_photo.getvalue()
             scan_id = hashlib.md5(raw_bytes).hexdigest()[:12]
-            existing = next((r for r in load_history() if r["id"] == scan_id), None)
+            existing = next((r for r in load_history(HISTORY_FILE) if r["id"] == scan_id), None)
 
             if existing and existing.get("settings_sig") == settings_sig:
                 rec = existing
@@ -450,13 +563,15 @@ with tab_cam:
                     st.error("4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை. நேராகப் போட்டோ எடுக்கவும்.")
                     rec = None
                 else:
-                    label = cand_name.strip() or f"Camera_Scan_{len(load_history()) + 1}"
-                    rec = upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig)
-                    st.toast("தானாகவே சேமிக்கப்பட்டது! (Saved Scans-ல் பார்க்கலாம்)")
+                    label = cand_name.strip() or f"Camera_Scan_{len(load_history(HISTORY_FILE)) + 1}"
+                    rec = upsert_scan_record(
+                        TEST_DIR, HISTORY_FILE, scan_id, label, summary, annotated_img, settings_sig
+                    )
+                    st.toast(f"'{active_test_name}'-ல் சேமிக்கப்பட்டது!")
 
             if rec:
                 st.success(
-                    f"Saved: {rec['Candidate']} | Correct: {rec['Correct']}/200 | "
+                    f"[{active_test_name}] {rec['Candidate']} | Correct: {rec['Correct']}/200 | "
                     f"Marks: {rec['Total Marks']} | Attendance: {rec['Attendance']}"
                 )
                 m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -467,7 +582,7 @@ with tab_cam:
                 m5.metric("Unanswered", rec["Unanswered"])
                 m6.metric("Marks", rec["Total Marks"])
 
-                img_path = os.path.join(HISTORY_DIR, rec["img_file"])
+                img_path = os.path.join(TEST_DIR, rec["img_file"])
                 if os.path.exists(img_path):
                     st.image(
                         img_path,
@@ -478,20 +593,20 @@ with tab_cam:
 # --- Tab 2: Upload / HD Camera ---
 with tab_upload:
     if not answer_key:
-        st.warning("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
+        st.warning(f"இடதுபுற Menu (>>) திறந்து '{active_test_name}'-க்கான Answer Key CSV-ஐ Upload செய்யவும்.")
     else:
-        st.caption("Upload செய்யும் அனைத்து தாள்களும் தானாகவே 'Saved Scans' பகுதியில் சேமிக்கப்படும்.")
         omr_files = st.file_uploader(
-            "Upload Portrait A4 OMR Images (JPG/PNG)",
+            f"Upload OMR Images for '{active_test_name}' (JPG/PNG)",
             type=["jpg", "jpeg", "png"],
-            accept_multiple_files=True
+            accept_multiple_files=True,
+            key=f"omr_uploader_{active_test_id}"
         )
 
         if omr_files:
             for file in omr_files:
                 raw_bytes = file.getvalue()
                 scan_id = hashlib.md5(raw_bytes).hexdigest()[:12]
-                existing = next((r for r in load_history() if r["id"] == scan_id), None)
+                existing = next((r for r in load_history(HISTORY_FILE) if r["id"] == scan_id), None)
 
                 if existing and existing.get("settings_sig") == settings_sig:
                     rec = existing
@@ -505,7 +620,9 @@ with tab_upload:
                         st.error(f"{file.name}: 4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை.")
                         continue
                     label = os.path.splitext(file.name)[0]
-                    rec = upsert_scan_record(scan_id, label, summary, annotated_img, settings_sig)
+                    rec = upsert_scan_record(
+                        TEST_DIR, HISTORY_FILE, scan_id, label, summary, annotated_img, settings_sig
+                    )
 
                 with st.expander(
                     f"{rec['Candidate']} — Correct: {rec['Correct']}/200 | Marks: {rec['Total Marks']}",
@@ -519,17 +636,17 @@ with tab_upload:
                     m5.metric("Unanswered", rec["Unanswered"])
                     m6.metric("Marks", rec["Total Marks"])
 
-                    img_path = os.path.join(HISTORY_DIR, rec["img_file"])
+                    img_path = os.path.join(TEST_DIR, rec["img_file"])
                     if os.path.exists(img_path):
                         st.image(img_path, use_container_width=True)
 
-# --- Tab 3: Saved Scans (வெளியே சென்று திரும்பினாலும் இங்கே அனைத்தும் இருக்கும்) ---
+# --- Tab 3: Saved Scans (Selected Test Only) ---
 with tab_saved:
-    records = load_history()
+    records = load_history(HISTORY_FILE)
     if not records:
-        st.info("இதுவரை எந்த OMR தாளும் சேமிக்கப்படவில்லை. Camera அல்லது Upload மூலம் ஸ்கேன் செய்யவும்.")
+        st.info(f"'{active_test_name}'-ல் இதுவரை எந்த OMR தாளும் சேமிக்கப்படவில்லை.")
     else:
-        st.subheader(f"சேமிக்கப்பட்ட அனைத்து தாள்கள் ({len(records)})")
+        st.subheader(f"{active_test_name} — சேமிக்கப்பட்ட தாள்கள் ({len(records)})")
 
         summary_cols = [
             "Candidate", "Scanned Time", "Attendance", "Correct", "Wrong",
@@ -538,19 +655,20 @@ with tab_saved:
         summary_df = pd.DataFrame(records)[summary_cols]
         st.dataframe(summary_df, use_container_width=True)
 
+        safe_test_fname = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in active_test_name)
         b1, b2 = st.columns(2)
         with b1:
             st.download_button(
-                "Download All Saved Results (CSV)",
+                f"Download '{active_test_name}' Results (CSV)",
                 summary_df.to_csv(index=False).encode("utf-8"),
-                f"tnpsc_omr_saved_results_{datetime.now().strftime('%Y%m%d')}.csv",
+                f"{safe_test_fname}_results_{datetime.now().strftime('%Y%m%d')}.csv",
                 "text/csv",
                 type="primary",
                 use_container_width=True
             )
         with b2:
-            if st.button("Clear All Saved Scans", use_container_width=True):
-                clear_all_history()
+            if st.button(f"Clear '{active_test_name}' Scans", use_container_width=True):
+                clear_test_history(TEST_DIR, HISTORY_FILE)
                 st.rerun()
 
         st.divider()
@@ -566,7 +684,7 @@ with tab_saved:
                 m5.metric("Unanswered", rec["Unanswered"])
                 m6.metric("Marks", rec["Total Marks"])
 
-                img_path = os.path.join(HISTORY_DIR, rec.get("img_file", ""))
+                img_path = os.path.join(TEST_DIR, rec.get("img_file", ""))
                 if os.path.exists(img_path):
                     st.image(
                         img_path,
@@ -575,19 +693,23 @@ with tab_saved:
                     )
 
                 c_dl, c_del = st.columns(2)
-                audit_path = os.path.join(HISTORY_DIR, rec.get("audit_file", ""))
+                audit_path = os.path.join(TEST_DIR, rec.get("audit_file", ""))
                 with c_dl:
                     if os.path.exists(audit_path):
                         with open(audit_path, "rb") as af:
                             st.download_button(
                                 "Download 200-Q Audit CSV",
                                 af.read(),
-                                f"audit_{rec['Candidate'].replace(' ', '_')}.csv",
+                                f"{safe_test_fname}_audit_{rec['Candidate'].replace(' ', '_')}.csv",
                                 "text/csv",
-                                key=f"hist_dl_{rec['id']}",
+                                key=f"hist_dl_{active_test_id}_{rec['id']}",
                                 use_container_width=True
                             )
                 with c_del:
-                    if st.button("Delete This Scan", key=f"hist_del_{rec['id']}", use_container_width=True):
-                        delete_scan_record(rec["id"])
+                    if st.button(
+                        "Delete This Scan",
+                        key=f"hist_del_{active_test_id}_{rec['id']}",
+                        use_container_width=True
+                    ):
+                        delete_scan_record(TEST_DIR, HISTORY_FILE, rec["id"])
                         st.rerun()
