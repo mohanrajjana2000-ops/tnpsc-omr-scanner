@@ -1,4 +1,4 @@
-﻿import streamlit as st
+import streamlit as st
 import cv2
 import numpy as np
 import pandas as pd
@@ -11,7 +11,7 @@ st.title("TNPSC Part-I (200 Questions — Capsule OMR) Scanner")
 
 LAYOUT_FILE = "omr_part1_layout.json"
 if not os.path.exists(LAYOUT_FILE):
-    st.error("முதலில் 'python generate_part1_omr.py' Run செய்து 'omr_part1_layout.json' கோப்பை உருவாக்கவும்.")
+    st.error("omr_part1_layout.json கோப்பு காணப்படவில்லை.")
     st.stop()
 
 with open(LAYOUT_FILE, "r", encoding="utf-8") as f:
@@ -19,15 +19,18 @@ with open(LAYOUT_FILE, "r", encoding="utf-8") as f:
 
 WARP_W_MM = LAYOUT["warp_width_mm"]
 WARP_H_MM = LAYOUT["warp_height_mm"]
-PX_PER_MM = 10  # 1850 x 2760 px உயர் தர ஸ்கேன்
+PX_PER_MM = 10  # 1850 x 2760 px
 WARP_W = int(round(WARP_W_MM * PX_PER_MM))
 WARP_H = int(round(WARP_H_MM * PX_PER_MM))
 EXPECTED_ASPECT = WARP_W_MM / WARP_H_MM
 OPTIONS = ["A", "B", "C", "D", "E"]
 
+# Camera மூலம் வரிசையாக Scan செய்யும் முடிவுகளைச் சேமிக்க Session State
+if "cam_batch" not in st.session_state:
+    st.session_state.cam_batch = []
+
 
 def order_quad(pts):
-    """4 மூலைப் புள்ளிகளை TL, TR, BL, BR வரிசையில் அடுக்கும்."""
     pts = np.array(pts, dtype=np.float32)
     s = pts.sum(axis=1)
     diff = np.diff(pts, axis=1).flatten()
@@ -39,7 +42,6 @@ def order_quad(pts):
 
 
 def find_corner_markers(image):
-    """4 மூலைகளில் உள்ள 6x6mm கருப்பு சதுரங்களை மட்டும் கண்டறியும்."""
     orig_h, orig_w = image.shape[:2]
     scale = 1.0
     if max(orig_h, orig_w) > 1600:
@@ -51,8 +53,11 @@ def find_corner_markers(image):
     h, w = work.shape[:2]
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # மொபைல் கேமரா resolution-க்கு ஏற்ப adaptive blockSize தானாக அமைதல்
+    blk = max(31, int(min(h, w) * 0.06) | 1)
     thresh = cv2.adaptiveThreshold(
-        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 91, 20
+        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blk, 18
     )
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
@@ -63,11 +68,11 @@ def find_corner_markers(image):
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if 0.00018 * img_area < area < 0.02 * img_area:
+        if 0.00018 * img_area < area < 0.025 * img_area:
             x, y, bw, bh = cv2.boundingRect(cnt)
             aspect = bw / float(bh)
             solidity = area / float(bw * bh)
-            if 0.70 <= aspect <= 1.40 and solidity > 0.72:
+            if 0.68 <= aspect <= 1.45 and solidity > 0.70:
                 M = cv2.moments(cnt)
                 if M["m00"] != 0:
                     candidates.append((M["m10"] / M["m00"], M["m01"] / M["m00"], area))
@@ -88,21 +93,21 @@ def find_corner_markers(image):
         left_h = np.linalg.norm(bl - tl)
         right_h = np.linalg.norm(br - tr)
 
-        if min(top_w, bot_w, left_h, right_h) < 0.30 * min(w, h):
+        if min(top_w, bot_w, left_h, right_h) < 0.25 * min(w, h):
             continue
-        if abs(top_w - bot_w) / max(top_w, bot_w) > 0.15:
+        if abs(top_w - bot_w) / max(top_w, bot_w) > 0.18:
             continue
-        if abs(left_h - right_h) / max(left_h, right_h) > 0.15:
+        if abs(left_h - right_h) / max(left_h, right_h) > 0.18:
             continue
 
         avg_w = (top_w + bot_w) / 2.0
         avg_h = (left_h + right_h) / 2.0
         ratio = avg_w / avg_h
 
-        if 0.50 <= ratio <= 0.85:
+        if 0.48 <= ratio <= 0.88:
             areas = [c[2] for c in comb]
             consistency = min(areas) / max(areas)
-            if consistency < 0.45:
+            if consistency < 0.42:
                 continue
             score = (avg_w * avg_h) * (1.0 - abs(ratio - EXPECTED_ASPECT)) * consistency
             if score > best_score:
@@ -113,7 +118,6 @@ def find_corner_markers(image):
 
 
 def check_capsule_fill(thresh, cx, cy, hw_px, hh_px):
-    """Capsule (Stadium) வடிவத்திற்குள் எத்தனை சதவீதம் கருப்பு ஷேட் உள்ளது எனக் கணக்கிடும்."""
     y1, y2 = max(0, cy - hh_px), min(thresh.shape[0], cy + hh_px + 1)
     x1, x2 = max(0, cx - hw_px), min(thresh.shape[1], cx + hw_px + 1)
     roi = thresh[y1:y2, x1:x2]
@@ -125,7 +129,6 @@ def check_capsule_fill(thresh, cx, cy, hw_px, hh_px):
     r = max(2, hh_px)
     dx = max(0, hw_px - r)
 
-    # நடுப்பகுதி செவ்வகம் + இருபுறமும் அரைவட்டங்கள் = துல்லியமான Capsule Mask
     if dx > 0:
         cv2.rectangle(mask, (lcx - dx, lcy - r), (lcx + dx, lcy + r), 255, -1)
     cv2.circle(mask, (lcx - dx, lcy), r, 255, -1)
@@ -139,11 +142,9 @@ def check_capsule_fill(thresh, cx, cy, hw_px, hh_px):
 
 
 def draw_capsule(img, center, hw_px, hh_px, color, thickness=3):
-    """மதிப்பீடு செய்யப்பட்ட படத்தின் மேல் Capsule வடிவ அடையாளம் வரையும்."""
     cx, cy = center
     r = max(2, hh_px)
     dx = max(0, hw_px - r)
-
     if dx > 0:
         cv2.line(img, (cx - dx, cy - r), (cx + dx, cy - r), color, thickness)
         cv2.line(img, (cx - dx, cy + r), (cx + dx, cy + r), color, thickness)
@@ -167,14 +168,13 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
     warped = cv2.warpPerspective(image, matrix, (WARP_W, WARP_H))
     annotated = warped.copy()
 
-    # Pink மற்றும் Light Pink வரிசைகளை நீக்கி கருப்புப் பேனாவை மட்டும் பிரித்தல்
     if print_mode == "color":
         channel = warped[:, :, 2]  # Red Channel
         inner_factor = 0.86
         c_val = 18
     else:
         channel = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-        inner_factor = 0.72  # B&W ஜெராக்ஸில் வெளிப்புற Capsule கோட்டைத் தவிர்க்க
+        inner_factor = 0.72
         c_val = 22
 
     blurred = cv2.GaussianBlur(channel, (3, 3), 0)
@@ -182,19 +182,17 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
         blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 101, c_val
     )
 
-    # கேள்வி Capsule அளவுகள் (பாதி அகலம் & பாதி உயரம்)
-    q_hw = (LAYOUT.get("bubble_w_mm", 4.60) / 2.0) * PX_PER_MM
+    q_hw = (LAYOUT.get("bubble_w_mm", 4.00) / 2.0) * PX_PER_MM
     q_hh = (LAYOUT.get("bubble_h_mm", 2.44) / 2.0) * PX_PER_MM
     eval_hw = max(6, int(round(q_hw * inner_factor)))
     eval_hh = max(4, int(round(q_hh * inner_factor)))
     draw_hw = int(round(q_hw)) + 3
     draw_hh = int(round(q_hh)) + 3
 
-    # Section-V Attendance Capsule அளவுகள்
-    att_hw = max(6, int(round((LAYOUT.get("attendance_w_mm", 5.40) / 2.0) * PX_PER_MM * inner_factor)))
-    att_hh = max(5, int(round((LAYOUT.get("attendance_h_mm", 3.00) / 2.0) * PX_PER_MM * inner_factor)))
-    att_draw_hw = int(round((LAYOUT.get("attendance_w_mm", 5.40) / 2.0) * PX_PER_MM)) + 3
-    att_draw_hh = int(round((LAYOUT.get("attendance_h_mm", 3.00) / 2.0) * PX_PER_MM)) + 3
+    att_hw = max(6, int(round((LAYOUT.get("attendance_w_mm", 4.80) / 2.0) * PX_PER_MM * inner_factor)))
+    att_hh = max(5, int(round((LAYOUT.get("attendance_h_mm", 2.85) / 2.0) * PX_PER_MM * inner_factor)))
+    att_draw_hw = int(round((LAYOUT.get("attendance_w_mm", 4.80) / 2.0) * PX_PER_MM)) + 3
+    att_draw_hh = int(round((LAYOUT.get("attendance_h_mm", 2.85) / 2.0) * PX_PER_MM)) + 3
 
     att_marks = []
     for label, (mx, my) in LAYOUT.get("attendance", {}).items():
@@ -212,7 +210,6 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
     else:
         attendance = "Unmarked"
 
-    # 200 கேள்விகளையும் மதிப்பீடு செய்தல்
     correct_cnt = wrong_cnt = double_cnt = opt_e_cnt = unanswered_cnt = 0
     details = []
 
@@ -267,7 +264,7 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
         })
 
     total_marks = round(correct_cnt * marks_per_q, 2)
-    summary = {
+    return {
         "Attendance": attendance,
         "Correct": correct_cnt,
         "Wrong": wrong_cnt,
@@ -277,44 +274,135 @@ def evaluate_omr(image, answer_key, print_mode="color", fill_threshold=0.45, mar
         "Unanswered": unanswered_cnt,
         "Marks": total_marks,
         "Details": details
-    }
-    return summary, annotated
+    }, annotated
 
 
 # ==========================================================
-# Streamlit Web UI
+# Sidebar: Answer Key & Scanner Settings
 # ==========================================================
-col1, col2 = st.columns([1, 2])
-
-with col1:
-    st.subheader("1. Answer Key & Settings")
+with st.sidebar:
+    st.header("1. Answer Key & Settings")
     key_file = st.file_uploader("Upload Answer Key CSV (Question, Answer)", type=["csv"])
     mode_choice = st.radio(
         "OMR Print Mode",
         ["Color Print (Pink/Magenta OMR)", "Black & White / Photocopy"]
     )
     print_mode = "color" if "Color" in mode_choice else "bw"
-    marks_per_q = st.number_input("Marks per Correct Question", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
-    sensitivity = st.slider("Shading Sensitivity Threshold", 0.25, 0.75, 0.45, 0.05)
+    marks_per_q = st.number_input("Marks per Question", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
+    sensitivity = st.slider("Shading Sensitivity", 0.25, 0.75, 0.45, 0.05)
 
-    st.subheader("2. Upload Scanned OMR Sheets")
+if not key_file:
+    st.info("முதலில் இடதுபுற Menu (>>) திறந்து Answer Key CSV கோப்பை Upload செய்யவும்.")
+    st.stop()
+
+df_key = pd.read_csv(key_file)
+df_key.columns = [c.strip().lower() for c in df_key.columns]
+answer_key = {
+    int(row[df_key.columns[0]]): str(row[df_key.columns[1]]).strip().upper()
+    for _, row in df_key.iterrows()
+}
+
+# ==========================================================
+# Main Tabs: Direct Mobile Camera vs Upload / HD Camera
+# ==========================================================
+tab_cam, tab_upload = st.tabs(["Direct Mobile Camera", "Upload / HD Camera (Batch)"])
+
+with tab_cam:
+    st.caption(
+        "குறிப்பு: கேமரா திறந்ததும் மேல் மூலையில் உள்ள Flip ஐகானை அழுத்தி Back Camera-க்கு மாற்றவும். "
+        "4 மூலை கருப்பு சதுரங்களும் தெளிவாகத் தெரியுமாறு நேராகப் போட்டோ எடுக்கவும்."
+    )
+    cand_name = st.text_input("Candidate Name / Register No", placeholder="எ.கா: Vigneshwaran V - 1042")
+    cam_photo = st.camera_input("OMR தாளைப் போட்டோ எடுக்கவும்")
+
+    if cam_photo is not None:
+        file_bytes = np.asarray(bytearray(cam_photo.getvalue()), dtype=np.uint8)
+        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+
+        if min(img.shape[:2]) < 550:
+            st.warning(
+                "கேமரா படம் குறைந்த Resolution-ல் உள்ளது. 200 கேள்விகளுக்குத் துல்லியம் குறைந்தால், "
+                "'Upload / HD Camera' Tab-ல் நேரடியாக HD போட்டோ எடுத்து Scan செய்யவும்."
+            )
+
+        summary, annotated_img = evaluate_omr(
+            img, answer_key, print_mode, sensitivity, marks_per_q
+        )
+
+        if summary is None:
+            st.error("4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை. நல்ல வெளிச்சத்தில் தாளை நேராக வைத்து மீண்டும் போட்டோ எடுக்கவும்.")
+        else:
+            st.success(f"Correct: {summary['Correct']} / 200  |  Marks: {summary['Marks']}  |  Attendance: {summary['Attendance']}")
+            m1, m2, m3, m4, m5, m6 = st.columns(6)
+            m1.metric("Correct", summary["Correct"])
+            m2.metric("Wrong", summary["Wrong"])
+            m3.metric("Double Shaded", summary["Double_Shaded"])
+            m4.metric("Option E", summary["Option_E"])
+            m5.metric("Unanswered", summary["Unanswered"])
+            m6.metric("Marks", summary["Marks"])
+
+            c_save, c_audit = st.columns(2)
+            with c_save:
+                if st.button("Save to Batch List", type="primary", use_container_width=True):
+                    label = cand_name.strip() or f"Candidate_{len(st.session_state.cam_batch) + 1}"
+                    st.session_state.cam_batch.append({
+                        "Candidate": label,
+                        "Attendance": summary["Attendance"],
+                        "Correct": summary["Correct"],
+                        "Wrong": summary["Wrong"],
+                        "Double Shaded": summary["Double_Shaded"],
+                        "Total Incorrect": summary["Total_Incorrect"],
+                        "Option E": summary["Option_E"],
+                        "Unanswered": summary["Unanswered"],
+                        "Total Marks": summary["Marks"]
+                    })
+                    st.toast(f"{label} சேமிக்கப்பட்டது!")
+
+            with c_audit:
+                detail_df = pd.DataFrame(summary["Details"])
+                st.download_button(
+                    "Download 200-Q Audit CSV",
+                    detail_df.to_csv(index=False).encode("utf-8"),
+                    f"audit_{(cand_name.strip() or 'camera_scan').replace(' ', '_')}.csv",
+                    "text/csv",
+                    use_container_width=True
+                )
+
+            st.image(
+                cv2.cvtColor(annotated_img, cv2.COLOR_BGR2RGB),
+                caption="Green: Correct | Red: Wrong | Orange: Double-Shaded | Blue: Actual Key | Grey: Option E",
+                use_container_width=True
+            )
+
+    if st.session_state.cam_batch:
+        st.divider()
+        st.subheader(f"Saved Camera Scans ({len(st.session_state.cam_batch)})")
+        cam_df = pd.DataFrame(st.session_state.cam_batch)
+        st.dataframe(cam_df, use_container_width=True)
+        b1, b2 = st.columns(2)
+        with b1:
+            st.download_button(
+                "Download All Saved Results (CSV)",
+                cam_df.to_csv(index=False).encode("utf-8"),
+                "tnpsc_camera_batch_results.csv",
+                "text/csv",
+                use_container_width=True
+            )
+        with b2:
+            if st.button("Clear Saved List", use_container_width=True):
+                st.session_state.cam_batch = []
+                st.rerun()
+
+with tab_upload:
+    st.caption("மொபைலில் 'Browse files' தொட்டு நேரடியாக Phone HD Camera-விலும் போட்டோ எடுக்கலாம், அல்லது பல படங்களை ஒன்றாக Upload செய்யலாம்.")
     omr_files = st.file_uploader(
         "Upload Portrait A4 OMR Images (JPG/PNG)",
         type=["jpg", "jpeg", "png"],
         accept_multiple_files=True
     )
 
-if key_file and omr_files:
-    df_key = pd.read_csv(key_file)
-    df_key.columns = [c.strip().lower() for c in df_key.columns]
-    answer_key = {
-        int(row[df_key.columns[0]]): str(row[df_key.columns[1]]).strip().upper()
-        for _, row in df_key.iterrows()
-    }
-
-    batch_results = []
-    with col2:
-        st.subheader("Evaluation Results")
+    if omr_files:
+        batch_results = []
         for file in omr_files:
             file_bytes = np.asarray(bytearray(file.read()), dtype=np.uint8)
             img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
@@ -323,7 +411,7 @@ if key_file and omr_files:
                 img, answer_key, print_mode, sensitivity, marks_per_q
             )
             if summary is None:
-                st.error(f"{file.name}: 4 மூலை கருப்பு சதுர அடையாளங்கள் தெளிவாகத் தெரியவில்லை.")
+                st.error(f"{file.name}: 4 மூலை கருப்பு சதுரங்கள் தெளிவாகத் தெரியவில்லை.")
                 continue
 
             batch_results.append({
